@@ -202,9 +202,14 @@ def main():
 
         # ---------- K4 起服务 ----------
         print('\n[K4] 启动服务')
-        if not port_free(PORT):
-            rec('端口 %d 空闲' % PORT, False, '被占用，换端口重跑')
-            return 1
+        # 端口不写死（与 K9 同理）：固定端口常被本机真服务占着，
+        # 那会把「被测程序没问题」变成整轮红，读的人还以为产品坏了。
+        # 向系统要一个空闲端口再用；测试项数不变，仍是 K4 的三项。
+        global PORT, BASE
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            PORT = probe.getsockname()[1]
+        BASE = 'http://127.0.0.1:%d' % PORT
         env = os.environ.copy()
         proc = subprocess.Popen([sys.executable, os.path.join('src', 'app.py'), '--port', str(PORT)],
                                 cwd=work, env=env, stdin=subprocess.DEVNULL,
