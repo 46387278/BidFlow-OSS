@@ -1,0 +1,117 @@
+name: release
+
+# 发布资产一律由 tag 触发打包，禁止手工打包后上传。
+# 起因：v1.2.0 的 Release 附件里 CHANGELOG 仍写着「待发布」，
+# 说明那个包不是 tag 所指的提交打出来的 —— 用户下载的正式包与仓库内容对不上。
+#
+# 只改这一个文件不会影响日常 CI（本工作流只在打 tag 时触发）。
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要重新打包发布的 tag（如 v1.2.0）'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # 手动触发时必须按输入的 tag 取代码。workflow_dispatch 默认取的是所选分支，
+          # 直接打包会把「分支最新」当成「tag 内容」，正是本工作流要杜绝的事。
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 定位 tag
+        id: tag
+        shell: pwsh
+        run: |
+          $ref = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ inputs.tag }}' } else { '${{ github.ref_name }}' }
+          if (-not $ref) { throw '拿不到 tag' }
+          "ref=$ref" >> $env:GITHUB_OUTPUT
+          Write-Host "tag = $ref"
+
+      # 版本守卫：tag / APP_VER / CHANGELOG 顶部 / README 四处必须一致。
+      # 这条闸的作用是把「发出去的包和源码对不上」挡在发布之前。
+      - name: 版本守卫
+        shell: pwsh
+        run: |
+          $tag = '${{ steps.tag.outputs.ref }}'
+          $ver = $tag.TrimStart('v')
+          $m = Select-String -Path src/app.py -Pattern "APP_VER\s*=\s*'([^']+)'" | Select-Object -First 1
+          if (-not $m) { throw 'src/app.py 里找不到 APP_VER' }
+          $app = $m.Matches[0].Groups[1].Value
+          $top = (Get-Content CHANGELOG.md -Encoding UTF8 | Where-Object { $_ -match '^## \[' } | Select-Object -First 1)
+          Write-Host "tag=$tag | APP_VER=$app | CHANGELOG 顶部=$top"
+          if ($app -ne $ver) { throw "APP_VER($app) 与 tag($ver) 不一致" }
+          if ($top -match '待发布|Unreleased') { throw "CHANGELOG 顶部仍是占位状态：$top" }
+          if ($top -notmatch [regex]::Escape($ver)) { throw "CHANGELOG 顶部与 tag 版本不一致：$top" }
+          if (-not (Select-String -Path README.md -Pattern ([regex]::Escape($ver)) -Quiet)) { throw "README 未出现版本号 $ver" }
+
+      - name: 许可证守卫
+        run: python tools/check_license.py
+
+      - name: 生成合成样本
+        run: python tools/make_sample_bid.py
+
+      - name: 单元与回归
+        shell: pwsh
+        run: |
+          foreach ($t in @(
+            'tests/test_split.py',
+            'tests/test_draft.py',
+            'tests/test_radar.py',
+            'tests/test_realworld.py',
+            'tests/test_leak_scan.py',
+            'tests/test_bid_score_fingerprint.py',
+            'tests/test_win_start_fingerprint.py',
+            'tests/test_config_port_fingerprint.py'
+          )) {
+            Write-Host "== $t"
+            python $t
+            if ($LASTEXITCODE -ne 0) { throw "$t 失败（exit $LASTEXITCODE）" }
+          }
+
+      - name: 打包
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          python tools/build_zip.py "dist/BidFlow_${{ steps.tag.outputs.ref }}.zip"
+          if ($LASTEXITCODE -ne 0) { throw '打包失败' }
+
+      - name: 装机测试（对打包产物，与客户拿到的是同一个 zip）
+        timeout-minutes: 20
+        run: python -u tests/test_install_cleanroom.py "dist/BidFlow_${{ steps.tag.outputs.ref }}.zip"
+
+      - name: 校验和
+        shell: pwsh
+        run: |
+          $f = "dist/BidFlow_${{ steps.tag.outputs.ref }}.zip"
+          $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+          "$h  $(Split-Path $f -Leaf)" | Out-File -Encoding ascii dist/SHA256SUMS.txt
+          Write-Host "sha256 = $h"
+
+      - name: 写入 Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = '${{ steps.tag.outputs.ref }}'
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title $tag --generate-notes --verify-tag
+          }
+          gh release upload $tag "dist/BidFlow_$tag.zip" dist/SHA256SUMS.txt --clobber
