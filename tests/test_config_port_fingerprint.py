@@ -30,7 +30,14 @@ def check_start(launcher_only=False):
         shutil.copy2(source / 'start.bat', work)
         if launcher_only:
             launcher = shutil.which('py.exe')
-            assert launcher, 'Windows Python launcher py.exe is required'
+            # 没有 py.exe 时跳过，而不是判失败：这条分支测的是 start.bat 的
+            # 「只有 launcher、没有 python」这条路。便携版 Python、未勾选
+            # launcher 的 python.org 安装、精简环境下 py.exe 本来就不存在，
+            # 那不是产品缺陷，硬断言只会让整套测试在这些环境里必红。
+            if not launcher:
+                print('[SKIP] %s: no py.exe (Windows Python launcher) on this machine; '
+                      'the launcher-only branch cannot be exercised here' % test_id)
+                return
             shutil.copy2(launcher, work / 'py.exe')
             env['PATH'] = os.pathsep.join((str(work), str(system32)))
             assert not shutil.which('python.exe', path=env['PATH'])
